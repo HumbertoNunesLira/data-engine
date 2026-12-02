@@ -1,0 +1,59 @@
+name: data-engine-cassandra
+
+# Versão exata fixada: 5.0.9
+x-base: &base
+  image: cassandra:5.0.9
+  # tini vira o PID 1. Sem isso, o Java seria o PID 1 e ignoraria o
+  # "kill -9" enviado de dentro do próprio contêiner (demonstração D2).
+  init: true
+  healthcheck:
+    test: ["CMD-SHELL", "cqlsh -e 'SELECT release_version FROM system.local' >/dev/null 2>&1"]
+    interval: 5s
+    timeout: 20s
+    retries: 60
+    start_period: 30s
+
+x-no-cluster: &no-cluster
+  <<: *base
+  profiles: ["cluster"]
+
+services:
+  # Nó único usado em D1, D2, D3, D4, D5 e D6.
+  cassandra:
+    <<: *base
+    profiles: ["single"]
+    environment:
+      CASSANDRA_CLUSTER_NAME: inmet-um-no
+      MAX_HEAP_SIZE: 1G
+      HEAP_NEWSIZE: 256M
+    volumes:
+      - dados:/var/lib/cassandra
+      - ./scripts:/scripts:ro
+
+  # Cluster de três nós usado só em D3 (réplicas e níveis de consistência).
+  cass1:
+    <<: *no-cluster
+    environment: &env-cluster
+      CASSANDRA_CLUSTER_NAME: inmet-tres-nos
+      CASSANDRA_SEEDS: cass1
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+    volumes: ["dados1:/var/lib/cassandra"]
+  cass2:
+    <<: *no-cluster
+    environment: *env-cluster
+    volumes: ["dados2:/var/lib/cassandra"]
+    depends_on:
+      cass1: { condition: service_healthy }
+  cass3:
+    <<: *no-cluster
+    environment: *env-cluster
+    volumes: ["dados3:/var/lib/cassandra"]
+    depends_on:
+      cass2: { condition: service_healthy }
+
+volumes:
+  dados:
+  dados1:
+  dados2:
+  dados3:
