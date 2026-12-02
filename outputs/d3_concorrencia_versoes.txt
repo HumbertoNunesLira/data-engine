@@ -1,0 +1,135 @@
+==============================================================
+D3. Concorrência e versões
+Pergunta: Sessões A e B (27.9 -> 28.4): o que B vê, onde fica a versão antiga, o que acontece com dois escritores?
+Data:     2026-12-02 13:45:49 -0300
+Versão:   Cassandra 5.0.9 (imagem 2f273c245a92)
+Nó:       cassandra (docker compose)
+==============================================================
+
+### 1. Estado inicial e primeira SSTable
+
+[cassandra] cqlsh> DROP KEYSPACE IF EXISTS inmet;
+
+[cassandra] cqlsh> CREATE KEYSPACE inmet WITH replication = {'class':'SimpleStrategy','replication_factor':1};
+CREATE TABLE inmet.leituras (
+  estacao text, dia date, hora int, temp double,
+  PRIMARY KEY ((estacao, dia), hora)
+) WITH CLUSTERING ORDER BY (hora ASC) AND compaction = {'class':'SizeTieredCompactionStrategy'};
+
+[cassandra] $ nodetool disableautocompaction inmet leituras
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9);
+
+[cassandra] $ nodetool flush inmet leituras
+
+### 2. B lê antes da escrita de A
+# Sessão B:
+
+[cassandra] cqlsh> SELECT estacao, hora, temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+
+ estacao | hora | temp | carimbo
+---------+------+------+------------------
+    A320 |   10 | 27.9 | 1796229965907971
+
+(1 rows)
+
+### 3. A escreve 28.4 (sem ler o valor antigo) e B lê de novo
+# Sessão A:
+
+[cassandra] cqlsh> UPDATE inmet.leituras SET temp = 28.4 WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+# Sessão B:
+
+[cassandra] cqlsh> SELECT estacao, hora, temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+
+ estacao | hora | temp | carimbo
+---------+------+------+------------------
+    A320 |   10 | 28.4 | 1796229973379140
+
+(1 rows)
+
+### 4. Onde ficou o 27.9? Flush da nova versão e sstabledump das duas SSTables
+
+[cassandra] $ nodetool flush inmet leituras
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-da3ae770ee6f11f19f77d9b4e7a7e8bd/*-Data.db; do echo $(basename $f); sstabledump -d $f; done
+nb-1-big-Data.db
+[A320:2026-11-12]@28 Row[info=[ts=1796229965907971] ]: 10 | [temp=27.9 ts=1796229965907971]
+nb-2-big-Data.db
+[A320:2026-11-12]@28 Row[info=[ts=-9223372036854775808] ]: 10 | [temp=28.4 ts=1796229973379140]
+# As duas versões coexistem no disco, em SSTables diferentes; a leitura as funde e fica com o maior carimbo.
+
+### 5. Dois escritores: o maior carimbo vence, sem erro, seja qual for a ordem de chegada
+
+[cassandra] cqlsh> TRUNCATE inmet.leituras;
+# Carimbos: A = 1796229993081004, B = 1796229994081004. B chega primeiro; A chega depois, com carimbo menor.
+# Sessão B:
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 28.4) USING TIMESTAMP 1796229994081004;
+# Sessão A:
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9) USING TIMESTAMP 1796229993081004;
+
+[cassandra] cqlsh> SELECT estacao, hora, temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+
+ estacao | hora | temp | carimbo
+---------+------+------+------------------
+    A320 |   10 | 28.4 | 1796229994081004
+
+(1 rows)
+
+### 6. Armadilha do relógio atrasado (Figura 14): relógio de A 100 s atrasado
+
+[cassandra] cqlsh> TRUNCATE inmet.leituras;
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9) USING TIMESTAMP 1796230002773097;
+# A escreve DEPOIS, mas com carimbo 1796229902773097 (100 s menor):
+
+[cassandra] cqlsh> UPDATE inmet.leituras USING TIMESTAMP 1796229902773097 SET temp = 28.4 WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+
+[cassandra] cqlsh> SELECT estacao, hora, temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+
+ estacao | hora | temp | carimbo
+---------+------+------+------------------
+    A320 |   10 | 27.9 | 1796230002773097
+
+(1 rows)
+# Nenhum erro e nenhum aviso: a escrita de A foi perdida.
+
+[cassandra] $ nodetool flush inmet leituras
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-da3ae770ee6f11f19f77d9b4e7a7e8bd/*-Data.db; do echo $(basename $f); sstabledump -d $f; done
+nb-4-big-Data.db
+[A320:2026-11-12]@28 Row[info=[ts=1796230002773097] ]: 10 | [temp=27.9 ts=1796230002773097]
+
+### 7. Remédio: escrita condicional (LWT)
+
+[cassandra] cqlsh> TRUNCATE inmet.leituras;
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9);
+# Sessão A (a condição vale):
+
+[cassandra] cqlsh> UPDATE inmet.leituras SET temp = 28.4 WHERE estacao='A320' AND dia='2026-11-12' AND hora=10 IF temp = 27.9;
+
+ [applied]
+-----------
+      True
+# Sessão B (a condição não vale mais; a resposta traz o valor atual):
+
+[cassandra] cqlsh> UPDATE inmet.leituras SET temp = 29.0 WHERE estacao='A320' AND dia='2026-11-12' AND hora=10 IF temp = 27.9;
+
+ [applied] | temp
+-----------+------
+     False | 28.4
+
+[cassandra] cqlsh> SELECT estacao, hora, temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+
+ estacao | hora | temp | carimbo
+---------+------+------+------------------
+    A320 |   10 | 28.4 | 1796230027045000
+
+(1 rows)
+# LWT não aceita carimbo escolhido pelo cliente (o carimbo vem da rodada de Paxos):
+
+[cassandra] cqlsh> UPDATE inmet.leituras USING TIMESTAMP 1796229902773097 SET temp = 29.0 WHERE estacao='A320' AND dia='2026-11-12' AND hora=10 IF temp = 28.4;
+<stdin>:2:InvalidRequest: Error from server: code=2200 [Invalid query] message="Cannot provide custom timestamp for conditional updates"
+(código de saída diferente de zero)

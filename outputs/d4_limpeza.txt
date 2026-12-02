@@ -1,0 +1,160 @@
+==============================================================
+D4. Limpeza (compactação)
+Pergunta: Quem remove o que ficou velho? Antes e depois com números.
+Data:     2026-12-02 13:47:15 -0300
+Versão:   Cassandra 5.0.9 (imagem 2f273c245a92)
+Nó:       cassandra (docker compose)
+==============================================================
+
+### 1. Preparação: compactação automática desligada, 4 cargas de atualização e 1 rodada de DELETE, com flush a cada uma
+
+[cassandra] cqlsh> DROP KEYSPACE IF EXISTS inmet;
+
+[cassandra] cqlsh> CREATE KEYSPACE inmet WITH replication = {'class':'SimpleStrategy','replication_factor':1};
+CREATE TABLE inmet.leituras (
+  estacao text, dia date, hora int, temp double,
+  PRIMARY KEY ((estacao, dia), hora)
+) WITH CLUSTERING ORDER BY (hora ASC) AND compaction = {'class':'SizeTieredCompactionStrategy'};
+
+[cassandra] $ nodetool disableautocompaction inmet leituras
+
+[cassandra] $ python3 /scripts/leituras.py 100 10 0 42 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+24000
+24000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 5.989 seconds (0 skipped).
+
+[cassandra] $ nodetool flush inmet leituras
+
+[cassandra] $ python3 /scripts/leituras.py 100 10 1 42 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+24000
+24000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 4.545 seconds (0 skipped).
+
+[cassandra] $ nodetool flush inmet leituras
+
+[cassandra] $ python3 /scripts/leituras.py 100 10 2 42 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+24000
+24000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 4.445 seconds (0 skipped).
+
+[cassandra] $ nodetool flush inmet leituras
+
+[cassandra] $ python3 /scripts/leituras.py 100 10 3 42 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+24000
+24000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 3.233 seconds (0 skipped).
+
+[cassandra] $ nodetool flush inmet leituras
+# DELETE de linhas: 20 estações x 10 dias x 24 h = 4800 tombstones de linha
+
+[cassandra] $ python3 -c "
+import datetime
+for e in range(1,21):
+  for d in range(10):
+    for h in range(24):
+      print(f\"DELETE FROM inmet.leituras WHERE estacao='S{e:04d}' AND dia='{datetime.date(2026,1,1)+datetime.timedelta(days=d)}' AND hora={h};\")
+" > /tmp/del.cql && wc -l < /tmp/del.cql && cqlsh -f /tmp/del.cql
+4800
+
+[cassandra] $ nodetool flush inmet leituras
+
+### 2. ANTES da compactação
+
+[cassandra] $ nodetool tablestats inmet.leituras | grep -E 'SSTable count|Space used \(live\)|Number of partitions|Droppable tombstone ratio|Memtable cell count'
+		SSTable count: 5
+		Old SSTable count: 0
+		Space used (live): 1139042
+		Number of partitions (estimate): 1000
+		Memtable cell count: 0
+		Droppable tombstone ratio: 0.00000
+
+[cassandra] $ du -sb /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | cut -f1; ls -l /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | grep -E 'Data.db'
+1139042
+-rw-r--r-- 1 cassandra cassandra 245824 Dec  2 16:47 nb-1-big-Data.db
+-rw-r--r-- 1 cassandra cassandra 242646 Dec  2 16:47 nb-2-big-Data.db
+-rw-r--r-- 1 cassandra cassandra 239894 Dec  2 16:48 nb-3-big-Data.db
+-rw-r--r-- 1 cassandra cassandra 234384 Dec  2 16:48 nb-4-big-Data.db
+-rw-r--r-- 1 cassandra cassandra  43563 Dec  2 16:48 nb-5-big-Data.db
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd/*-Data.db; do echo $(basename $f): linhas=$(sstabledump -d $f | grep -c 'Row\[') tombstones=$(sstabledump $f | grep -c '"deletion_info"') $(sstablemetadata -g 864000 $f | grep -i droppable); done
+nb-1-big-Data.db: linhas=24000 tombstones=0 Estimated droppable tombstones: 0.0
+nb-2-big-Data.db: linhas=24000 tombstones=0 Estimated droppable tombstones: 0.0
+nb-3-big-Data.db: linhas=24000 tombstones=0 Estimated droppable tombstones: 0.0
+nb-4-big-Data.db: linhas=24000 tombstones=0 Estimated droppable tombstones: 0.0
+nb-5-big-Data.db: linhas=4800 tombstones=4800 Estimated droppable tombstones: 0.0
+
+### 3. Compactação com gc_grace_seconds padrão (864000 s = 10 dias): as versões velhas somem, as tombstones ficam
+
+[cassandra] $ nodetool compact inmet leituras
+
+[cassandra] $ nodetool compactionhistory | grep -E 'leituras|compacted_at' | head -5
+id                                   keyspace_name columnfamily_name   compacted_at            bytes_in bytes_out rows_merged     compaction_properties             
+5f53c7b0-ee70-11f1-9f77-d9b4e7a7e8bd inmet         leituras            2026-12-02T16:49:43.226 1006311  244547    {4:800, 5:200}  {compaction_type:Major compaction}
+
+[cassandra] $ nodetool tablestats inmet.leituras | grep -E 'SSTable count|Space used \(live\)|Number of partitions|Droppable tombstone ratio|Memtable cell count'
+		SSTable count: 1
+		Old SSTable count: 0
+		Space used (live): 275201
+		Number of partitions (estimate): 1000
+		Memtable cell count: 0
+		Droppable tombstone ratio: 0.00000
+
+[cassandra] $ du -sb /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | cut -f1; ls -l /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | grep -E 'Data.db'
+275201
+-rw-r--r-- 1 cassandra cassandra 244556 Dec  2 16:49 nb-6-big-Data.db
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd/*-Data.db; do echo $(basename $f): linhas=$(sstabledump -d $f | grep -c 'Row\[') tombstones=$(sstabledump $f | grep -c '"deletion_info"') $(sstablemetadata -g 864000 $f | grep -i droppable); done
+nb-6-big-Data.db: linhas=24000 tombstones=4800 Estimated droppable tombstones: 0.0
+
+### 4. gc_grace_seconds reduzido para 5 s: as tombstones passam a ser descartáveis (droppable)
+
+[cassandra] cqlsh> ALTER TABLE inmet.leituras WITH gc_grace_seconds = 5;
+
+[cassandra] $ sleep 10
+
+[cassandra] $ nodetool tablestats inmet.leituras | grep -E 'SSTable count|Space used \(live\)|Number of partitions|Droppable tombstone ratio|Memtable cell count'
+		SSTable count: 1
+		Old SSTable count: 0
+		Space used (live): 275201
+		Number of partitions (estimate): 1000
+		Memtable cell count: 0
+		Droppable tombstone ratio: 0.24000
+
+[cassandra] $ du -sb /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | cut -f1; ls -l /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | grep -E 'Data.db'
+275201
+-rw-r--r-- 1 cassandra cassandra 244556 Dec  2 16:49 nb-6-big-Data.db
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd/*-Data.db; do echo $(basename $f): linhas=$(sstabledump -d $f | grep -c 'Row\[') tombstones=$(sstabledump $f | grep -c '"deletion_info"') $(sstablemetadata -g 5 $f | grep -i droppable); done
+nb-6-big-Data.db: linhas=24000 tombstones=4800 Estimated droppable tombstones: 0.24
+
+### 5. Nova compactação: as tombstones somem de fato
+
+[cassandra] $ nodetool compact inmet leituras
+
+[cassandra] $ nodetool tablestats inmet.leituras | grep -E 'SSTable count|Space used \(live\)|Number of partitions|Droppable tombstone ratio|Memtable cell count'
+		SSTable count: 1
+		Old SSTable count: 0
+		Space used (live): 212456
+		Number of partitions (estimate): 800
+		Memtable cell count: 0
+		Droppable tombstone ratio: 0.00000
+
+[cassandra] $ du -sb /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | cut -f1; ls -l /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd | grep -E 'Data.db'
+212456
+-rw-r--r-- 1 cassandra cassandra 186623 Dec  2 16:50 nb-7-big-Data.db
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-0d8f77d0ee7011f19f77d9b4e7a7e8bd/*-Data.db; do echo $(basename $f): linhas=$(sstabledump -d $f | grep -c 'Row\[') tombstones=$(sstabledump $f | grep -c '"deletion_info"') $(sstablemetadata -g 5 $f | grep -i droppable); done
+nb-7-big-Data.db: linhas=19200 tombstones=0 Estimated droppable tombstones: 0.0
+
+### 6. Contagem lógica final: S0001 apagada, S0021 intacta
+
+[cassandra] cqlsh> SELECT COUNT(*) FROM inmet.leituras WHERE estacao='S0001' AND dia='2026-01-01';
+SELECT COUNT(*) FROM inmet.leituras WHERE estacao='S0021' AND dia='2026-01-01';
+
+ count
+-------
+     0
+
+(1 rows)
+
+ count
+-------
+    24
+
+(1 rows)

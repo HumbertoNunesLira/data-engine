@@ -1,0 +1,189 @@
+==============================================================
+D1. Estrutura física
+Pergunta: Como a leitura (A320, 10h, temp = 27.9) fica armazenada?
+Data:     2026-12-02 13:42:14 -0300
+Versão:   Cassandra 5.0.9 (imagem 2f273c245a92)
+Nó:       cassandra (docker compose)
+==============================================================
+
+### 1. Esquema: partição = estação + dia, clustering = hora
+
+[cassandra] cqlsh> DROP KEYSPACE IF EXISTS inmet;
+
+[cassandra] cqlsh> CREATE KEYSPACE inmet WITH replication = {'class':'SimpleStrategy','replication_factor':1};
+CREATE TABLE inmet.leituras (
+  estacao text, dia date, hora int, temp double,
+  PRIMARY KEY ((estacao, dia), hora)
+) WITH CLUSTERING ORDER BY (hora ASC) AND compaction = {'class':'SizeTieredCompactionStrategy'};
+
+[cassandra] cqlsh> DESCRIBE TABLE inmet.leituras;
+
+CREATE TABLE inmet.leituras (
+    estacao text,
+    dia date,
+    hora int,
+    temp double,
+    PRIMARY KEY ((estacao, dia), hora)
+) WITH CLUSTERING ORDER BY (hora ASC)
+    AND additional_write_policy = '99p'
+    AND allow_auto_snapshot = true
+    AND bloom_filter_fp_chance = 0.01
+    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}
+    AND cdc = false
+    AND comment = ''
+    AND compaction = {'class': 'org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy', 'max_threshold': '32', 'min_threshold': '4'}
+    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}
+    AND memtable = 'default'
+    AND crc_check_chance = 1.0
+    AND default_time_to_live = 0
+    AND extensions = {}
+    AND gc_grace_seconds = 864000
+    AND incremental_backups = true
+    AND max_index_interval = 2048
+    AND memtable_flush_period_in_ms = 0
+    AND min_index_interval = 128
+    AND read_repair = 'BLOCKING'
+    AND speculative_retry = '99p';
+
+### 2. Inserção da leitura central da aula (ainda na memtable e no commitlog)
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9);
+
+[cassandra] $ ls -l /var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9
+total 0
+# Antes do flush ainda não existe SSTable no diretório da tabela.
+
+### 3. Flush: a memtable vira uma SSTable imutável
+
+[cassandra] $ nodetool flush inmet leituras
+
+[cassandra] $ ls -l /var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9
+total 36
+-rw-r--r-- 1 cassandra cassandra   47 Dec  2 16:42 nb-1-big-CompressionInfo.db
+-rw-r--r-- 1 cassandra cassandra   53 Dec  2 16:42 nb-1-big-Data.db
+-rw-r--r-- 1 cassandra cassandra    9 Dec  2 16:42 nb-1-big-Digest.crc32
+-rw-r--r-- 1 cassandra cassandra   16 Dec  2 16:42 nb-1-big-Filter.db
+-rw-r--r-- 1 cassandra cassandra   18 Dec  2 16:42 nb-1-big-Index.db
+-rw-r--r-- 1 cassandra cassandra 4943 Dec  2 16:42 nb-1-big-Statistics.db
+-rw-r--r-- 1 cassandra cassandra   86 Dec  2 16:42 nb-1-big-Summary.db
+-rw-r--r-- 1 cassandra cassandra   92 Dec  2 16:42 nb-1-big-TOC.txt
+
+[cassandra] $ cat /var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9/*-big-TOC.txt
+CompressionInfo.db
+Data.db
+Digest.crc32
+Filter.db
+Index.db
+Statistics.db
+Summary.db
+TOC.txt
+
+### 4. Conteúdo da SSTable com sstabledump (partição, célula e timestamp)
+
+[cassandra] $ sstabledump /var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9/nb-1-big-Data.db
+[
+  {
+    "table kind" : "REGULAR",
+    "partition" : {
+      "key" : [ "A320", "2026-11-12" ],
+      "position" : 28
+    },
+    "rows" : [
+      {
+        "type" : "row",
+        "position" : 28,
+        "clustering" : [ 10 ],
+        "liveness_info" : { "tstamp" : "2026-12-02T16:42:29.194709Z" },
+        "cells" : [
+          { "name" : "temp", "value" : 27.9 }
+        ]
+      }
+    ]
+  }
+]
+[cassandra] $ sstabledump -d /var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9/nb-1-big-Data.db
+[A320:2026-11-12]@28 Row[info=[ts=1796229749194709] ]: 10 | [temp=27.9 ts=1796229749194709]
+
+### 5. Metadados da SSTable
+
+[cassandra] $ sstablemetadata /var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9/nb-1-big-Data.db
+SSTable: /var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9/nb-1-big
+Partitioner: org.apache.cassandra.dht.Murmur3Partitioner
+Bloom Filter FP chance: 0.01
+Minimum timestamp: 12/02/2026 16:42:29 (1796229749194709)
+Maximum timestamp: 12/02/2026 16:42:29 (1796229749194709)
+Duration: Days: 0 Hours: 0 Minutes: 0 Seconds: 0
+SSTable min local deletion time: no tombstones (9223372036854775807)
+SSTable max local deletion time: no tombstones (9223372036854775807)
+Compressor: org.apache.cassandra.io.compress.LZ4Compressor
+Compression ratio: 1.0425531914893618
+TTL min: 0
+TTL max: 0
+First token: 4047402958290218149 (A320:2026-11-12)
+Last token: 4047402958290218149 (A320:2026-11-12)
+Covered clusterings: [10, 10]
+Estimated droppable tombstones: 0.0
+SSTable Level: 0
+Repaired at: 0
+Originating host id: 671c227a-d7c9-44d4-8545-a11a43168a43
+Pending repair: --
+Replay positions covered: {CommitLogPosition(segmentId=1796229668099, position=62448)=CommitLogPosition(segmentId=1796229668099, position=62624)}
+totalColumnsSet: 1
+totalRows: 1
+Estimated tombstone drop times: 
+   Drop Time | Count  (%)  Histogram 
+   Percentiles
+   50th      0 
+   75th      0 
+   95th      0 
+   98th      0 
+   99th      0 
+   Min       0 
+   Max       0 
+Partition Size: 
+   Size (bytes) | Count  (%)  Histogram 
+   50 (50 B)    |     1 (100) OOOOOOOOOOOOOOOOOOOOOOOOOOOOOO
+   Percentiles
+   50th      50 (50 B)
+   75th      50 (50 B)
+   95th      50 (50 B)
+   98th      50 (50 B)
+   99th      50 (50 B)
+   Min       43 (43 B)
+   Max       50 (50 B)
+Column Count: 
+   Columns | Count  (%)  Histogram 
+   1       |     1 (100) OOOOOOOOOOOOOOOOOOOOOOOOOOOOOO
+   Percentiles
+   50th      1
+   75th      1
+   95th      1
+   98th      1
+   99th      1
+   Min       0
+   Max       1
+Local token space coverage: NaN
+Estimated cardinality: 1
+EncodingStats minTTL: 0
+EncodingStats minLocalDeletionTime: 09/22/2015 00:00:00 (1442880000)
+EncodingStats minTimestamp: 12/02/2026 16:42:29 (1796229749194709)
+KeyType: org.apache.cassandra.db.marshal.CompositeType(org.apache.cassandra.db.marshal.UTF8Type,org.apache.cassandra.db.marshal.SimpleDateType)
+ClusteringTypes: [org.apache.cassandra.db.marshal.Int32Type]
+StaticColumns: 
+RegularColumns: temp:org.apache.cassandra.db.marshal.DoubleType
+IsTransient: false
+
+### 6. Bytes do arquivo de dados (comprimido em chunks) e token da partição
+
+[cassandra] $ python3 -c "d=open('/var/lib/cassandra/data/inmet/leituras-59cddc00ee6f11f18ef9c32b0b9577c9/nb-1-big-Data.db','rb').read(); print(len(d),'bytes'); print(' '.join('%02x'%b for b in d)); print(''.join(chr(b) if 32<=b<127 else '.' for b in d))"
+53 bytes
+2f 00 00 00 f2 07 00 0e 00 04 41 33 32 30 00 00 04 80 00 51 21 00 7f ff ff ff 80 00 01 00 10 24 07 00 e0 0a 0b 1c 00 08 40 3b e6 66 66 66 66 66 01 d5 30 ef ca
+/.........A320.....Q!..........$........@;.fffff..0..
+
+[cassandra] cqlsh> SELECT token(estacao, dia) AS token_particao, estacao, dia, hora, temp, WRITETIME(temp) AS carimbo FROM inmet.leituras;
+
+ token_particao      | estacao | dia        | hora | temp | carimbo
+---------------------+---------+------------+------+------+------------------
+ 4047402958290218149 |    A320 | 2026-11-12 |   10 | 27.9 | 1796229749194709
+
+(1 rows)

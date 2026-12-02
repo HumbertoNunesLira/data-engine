@@ -1,0 +1,243 @@
+==============================================================
+D5. Posição RUM
+Pergunta: Quanto custam escrita (U), leitura (R) e espaço (M), em números?
+Data:     2026-12-02 13:51:06 -0300
+Versão:   Cassandra 5.0.9 (imagem 2f273c245a92)
+Nó:       cassandra (docker compose)
+==============================================================
+
+Linhas por rodada: 96000. Tamanho lógico: 21 B por linha (estacao 5 + dia 4 + hora 4 + temp 8).
+write_bytes vem de /proc/<pid do java>/io (tudo que o processo mandou ao disco, inclusive ruído de fundo).
+
+### 1. Ruído de fundo: nó ocioso por 30 s
+RESULTADO ocioso 30 s                  write_bytes=12288
+
+### 2. Carga base (versão 0) e flush
+
+[cassandra] cqlsh> DROP KEYSPACE IF EXISTS inmet;
+
+[cassandra] cqlsh> CREATE KEYSPACE inmet WITH replication = {'class':'SimpleStrategy','replication_factor':1};
+CREATE TABLE inmet.leituras (
+  estacao text, dia date, hora int, temp double,
+  PRIMARY KEY ((estacao, dia), hora)
+) WITH CLUSTERING ORDER BY (hora ASC) AND compaction = {'class':'SizeTieredCompactionStrategy'};
+
+[cassandra] $ nodetool disableautocompaction inmet leituras
+
+[cassandra] $ python3 /scripts/leituras.py 400 10 0 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+96000
+96000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 12.130 seconds (0 skipped).
+
+[cassandra] $ nodetool flush inmet leituras
+
+### 3. Amplificação de escrita: 4 rodadas de UPDATE (INSERT das mesmas chaves) + flush
+
+[cassandra] $ python3 /scripts/leituras.py 400 10 1 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+96000
+96000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 10.816 seconds (0 skipped).
+RESULTADO update 1 (commitlog)         write_bytes=7663616  por linha=79.8 B  /21 B lógicos=3.80x  /8 B (só temp)=9.98x
+
+[cassandra] $ nodetool flush inmet leituras
+RESULTADO flush 1 (SSTable)            write_bytes=1134592  por linha=11.8 B  /21 B lógicos=0.56x  /8 B (só temp)=1.48x
+
+[cassandra] $ python3 /scripts/leituras.py 400 10 2 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+96000
+96000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 11.451 seconds (0 skipped).
+RESULTADO update 2 (commitlog)         write_bytes=7667712  por linha=79.9 B  /21 B lógicos=3.80x  /8 B (só temp)=9.98x
+
+[cassandra] $ nodetool flush inmet leituras
+RESULTADO flush 2 (SSTable)            write_bytes=1130496  por linha=11.8 B  /21 B lógicos=0.56x  /8 B (só temp)=1.47x
+
+[cassandra] $ python3 /scripts/leituras.py 400 10 3 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+96000
+96000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 11.812 seconds (0 skipped).
+RESULTADO update 3 (commitlog)         write_bytes=7639040  por linha=79.6 B  /21 B lógicos=3.79x  /8 B (só temp)=9.95x
+
+[cassandra] $ nodetool flush inmet leituras
+RESULTADO flush 3 (SSTable)            write_bytes=1142784  por linha=11.9 B  /21 B lógicos=0.57x  /8 B (só temp)=1.49x
+
+[cassandra] $ python3 /scripts/leituras.py 400 10 4 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+96000
+96000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 10.654 seconds (0 skipped).
+RESULTADO update 4 (commitlog)         write_bytes=7675904  por linha=80.0 B  /21 B lógicos=3.81x  /8 B (só temp)=9.99x
+
+[cassandra] $ nodetool flush inmet leituras
+RESULTADO flush 4 (SSTable)            write_bytes=1134592  por linha=11.8 B  /21 B lógicos=0.56x  /8 B (só temp)=1.48x
+RESULTADO 4 updates + 4 flushes        write_bytes=35188736  por linha=91.6 B  /21 B lógicos=4.36x  /8 B (só temp)=11.45x
+
+### 4. Espaço antes da compactação
+
+[cassandra] $ ls -l /var/lib/cassandra/data/inmet/leituras-aa2befb0ee7011f19f77d9b4e7a7e8bd | grep Data.db
+-rw-r--r-- 1 cassandra cassandra 992665 Dec  2 16:52 nb-1-big-Data.db
+-rw-r--r-- 1 cassandra cassandra 990370 Dec  2 16:52 nb-2-big-Data.db
+-rw-r--r-- 1 cassandra cassandra 993195 Dec  2 16:52 nb-3-big-Data.db
+-rw-r--r-- 1 cassandra cassandra 994355 Dec  2 16:53 nb-4-big-Data.db
+-rw-r--r-- 1 cassandra cassandra 995723 Dec  2 16:53 nb-5-big-Data.db
+
+[cassandra] $ nodetool tablestats inmet.leituras | grep -E 'SSTable count|Space used \(live\)|Number of partitions|Bloom filter (false|space)|Compression'
+		SSTable count: 5
+		Old SSTable count: 0
+		Space used (live): 5497822
+		SSTable Compression Ratio: 0.47014
+		Number of partitions (estimate): 3998
+		Bloom filter false positives: 0
+		Bloom filter false ratio: 0.00000
+		Bloom filter space used: 25080
+		Compression metadata off heap memory used: 5176
+
+### 5. Amplificação de leitura ANTES: TRACING de uma leitura e filtro de Bloom
+# Leitura da partição inteira (dia inteiro da S0001): não pode parar cedo, funde as 5 SSTables
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT hora, temp FROM inmet.leituras WHERE estacao='S0001' AND dia='2026-01-01';" | cqlsh | grep -E 'sstable|SSTable|Bloom|Key cache|memtable|Merged|Read [0-9]+ live|Partition index|^ +[0-9]' | cut -c1-170
+    0 | 22.6
+    1 |   22
+    2 | 21.9
+    3 | 22.7
+    4 | 22.6
+    5 | 22.3
+    6 | 24.8
+    7 | 25.5
+    8 | 26.8
+    9 | 28.4
+   10 | 29.7
+   11 | 31.5
+   12 | 31.9
+   13 | 31.9
+   14 | 31.4
+   15 |   31
+   16 | 31.5
+   17 | 31.6
+   18 | 29.5
+   19 | 28.2
+   20 | 27.4
+   21 | 24.5
+   22 | 24.3
+   23 | 23.9
+                                                                              Acquiring sstable references [ReadStage-1] | 2026-12-02 16:53:39.793000 | 172.24.0.2 |      
+                                 Skipped 0/5 non-slice-intersecting sstables, included 0 due to tombstones [ReadStage-1] | 2026-12-02 16:53:39.793001 | 172.24.0.2 |      
+                                                             Partition index found for sstable 1, size = 0 [ReadStage-1] | 2026-12-02 16:53:39.794000 | 172.24.0.2 |      
+                                                             Partition index found for sstable 2, size = 0 [ReadStage-1] | 2026-12-02 16:53:39.794001 | 172.24.0.2 |      
+                                                             Partition index found for sstable 3, size = 0 [ReadStage-1] | 2026-12-02 16:53:39.795000 | 172.24.0.2 |      
+                                                             Partition index found for sstable 4, size = 0 [ReadStage-1] | 2026-12-02 16:53:39.796000 | 172.24.0.2 |      
+                                                             Partition index found for sstable 5, size = 0 [ReadStage-1] | 2026-12-02 16:53:39.797000 | 172.24.0.2 |      
+                                                                 Merged data from memtables and 5 sstables [ReadStage-1] | 2026-12-02 16:53:39.798000 | 172.24.0.2 |      
+                                                                   Read 24 live rows and 0 tombstone cells [ReadStage-1] | 2026-12-02 16:53:39.799000 | 172.24.0.2 |      
+# Leitura por chave completa: as SSTables são lidas da mais nova para a mais velha e a busca para quando a coluna já foi achada
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT temp FROM inmet.leituras WHERE estacao='S0001' AND dia='2026-01-01' AND hora=10;" | cqlsh | grep -E 'sstable|SSTable|Bloom|Key cache|memtable|Merged|Read [0-9]+ live|Partition index|^ +[0-9]' | cut -c1-170
+ 29.7
+                                                                                    Acquiring sstable references [ReadStage-3] | 2026-12-02 16:53:41.892001 | 172.24.0.2 |
+                                                                                       Merging memtable contents [ReadStage-3] | 2026-12-02 16:53:41.892002 | 172.24.0.2 |
+                                                                           Key cache hit for sstable 5, size = 0 [ReadStage-3] | 2026-12-02 16:53:41.892003 | 172.24.0.2 |
+                                                                          Read 1 live rows and 0 tombstone cells [ReadStage-3] | 2026-12-02 16:53:41.893000 | 172.24.0.2 |
+# Partição que só existe em uma SSTable (A320 gravada e descarregada agora):
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9);
+
+[cassandra] $ nodetool flush inmet leituras
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT temp FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;" | cqlsh | grep -E 'sstable|SSTable|Bloom|Key cache|memtable|Merged|Read [0-9]+ live|Partition index|^ +[0-9]' | cut -c1-170
+ 27.9
+                                                                                    Acquiring sstable references [ReadStage-2] | 2026-12-02 16:53:48.693001 | 172.24.0.2 |
+                                                                                       Merging memtable contents [ReadStage-2] | 2026-12-02 16:53:48.693002 | 172.24.0.2 |
+                                                                   Partition index found for sstable 6, size = 0 [ReadStage-2] | 2026-12-02 16:53:48.693003 | 172.24.0.2 |
+                                                                          Read 1 live rows and 0 tombstone cells [ReadStage-2] | 2026-12-02 16:53:48.694000 | 172.24.0.2 |
+# A mesma partição A320 lida por inteiro: o filtro de Bloom descarta as 5 SSTables que não a contêm
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT hora, temp FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12';" | cqlsh | grep -E 'sstable|SSTable|Bloom|Key cache|memtable|Merged|Read [0-9]+ live|Partition index|^ +[0-9]' | cut -c1-170
+   10 | 27.9
+                                                                             Acquiring sstable references [ReadStage-2] | 2026-12-02 16:53:50.700001 | 172.24.0.2 |       
+                                Skipped 0/6 non-slice-intersecting sstables, included 0 due to tombstones [ReadStage-2] | 2026-12-02 16:53:50.701000 | 172.24.0.2 |       
+                                                                   Bloom filter allows skipping sstable 1 [ReadStage-2] | 2026-12-02 16:53:50.701001 | 172.24.0.2 |       
+                                                                   Bloom filter allows skipping sstable 2 [ReadStage-2] | 2026-12-02 16:53:50.701002 | 172.24.0.2 |       
+                                                                   Bloom filter allows skipping sstable 3 [ReadStage-2] | 2026-12-02 16:53:50.701003 | 172.24.0.2 |       
+                                                                   Bloom filter allows skipping sstable 4 [ReadStage-2] | 2026-12-02 16:53:50.701004 | 172.24.0.2 |       
+                                                                   Bloom filter allows skipping sstable 5 [ReadStage-2] | 2026-12-02 16:53:50.701005 | 172.24.0.2 |       
+                                                                    Key cache hit for sstable 6, size = 0 [ReadStage-2] | 2026-12-02 16:53:50.701006 | 172.24.0.2 |       
+                                                                Merged data from memtables and 1 sstables [ReadStage-2] | 2026-12-02 16:53:50.701007 | 172.24.0.2 |       
+                                                                   Read 1 live rows and 0 tombstone cells [ReadStage-2] | 2026-12-02 16:53:50.701008 | 172.24.0.2 |       
+# Partição inexistente: o filtro de Bloom descarta as SSTables.
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT temp FROM inmet.leituras WHERE estacao='X999' AND dia='2026-11-12' AND hora=10;" | cqlsh | grep -E 'sstable|SSTable|Bloom|Key cache|memtable|Merged|Read [0-9]+ live|Partition index|^ +[0-9]' | cut -c1-170
+                                                                                   Acquiring sstable references [ReadStage-1] | 2026-12-02 16:53:53.176000 | 172.24.0.2 | 
+                                                                                      Merging memtable contents [ReadStage-1] | 2026-12-02 16:53:53.176001 | 172.24.0.2 | 
+                                                                         Bloom filter allows skipping sstable 5 [ReadStage-1] | 2026-12-02 16:53:53.176002 | 172.24.0.2 | 
+                                                                         Bloom filter allows skipping sstable 4 [ReadStage-1] | 2026-12-02 16:53:53.176003 | 172.24.0.2 | 
+                                                                         Bloom filter allows skipping sstable 3 [ReadStage-1] | 2026-12-02 16:53:53.176004 | 172.24.0.2 | 
+                                                                         Bloom filter allows skipping sstable 2 [ReadStage-1] | 2026-12-02 16:53:53.176005 | 172.24.0.2 | 
+                                                                         Bloom filter allows skipping sstable 1 [ReadStage-1] | 2026-12-02 16:53:53.176006 | 172.24.0.2 | 
+                                                                         Read 0 live rows and 0 tombstone cells [ReadStage-1] | 2026-12-02 16:53:53.176007 | 172.24.0.2 | 
+
+[cassandra] $ nodetool tablehistograms inmet leituras | head -12
+inmet/leituras histograms
+Percentile      Read Latency     Write Latency          SSTables    Partition Size        Cell Count
+                    (micros)          (micros)                             (bytes)                  
+50%                  1331.00              7.00              1.00               535                24
+75%                  1597.00             12.00              1.00               535                24
+95%                  6866.00             35.00              5.00               535                24
+98%                  6866.00             60.00              5.00               535                24
+99%                  6866.00            103.00              5.00               535                24
+Min                   925.00              0.00              0.00                43                 0
+Max                  6866.00         105778.00              5.00               535                24
+
+
+### 6. Amplificação de escrita da compactação
+
+[cassandra] $ nodetool compact inmet leituras
+RESULTADO compactação                  write_bytes=1183744  por linha=12.3 B  /21 B lógicos=0.59x  /8 B (só temp)=1.54x
+RESULTADO 4 updates+flushes+compactação write_bytes=36372480  por linha=94.7 B  /21 B lógicos=4.51x  /8 B (só temp)=11.84x
+
+[cassandra] $ nodetool compactionhistory | grep -E 'leituras|compacted_at' | head -3
+id                                   keyspace_name columnfamily_name   compacted_at            bytes_in bytes_out rows_merged     compaction_properties             
+f8fa7f30-ee70-11f1-9f77-d9b4e7a7e8bd inmet         leituras            2026-12-02T16:54:01.377 4966361  997258    {1:1, 5:4000}   {compaction_type:Major compaction}
+82833220-ee70-11f1-9f77-d9b4e7a7e8bd inmet         leituras            2026-12-02T16:50:42.141 244547   186614    {1:1000}        {compaction_type:Major compaction}
+
+### 7. DEPOIS: espaço e leitura
+
+[cassandra] $ ls -l /var/lib/cassandra/data/inmet/leituras-aa2befb0ee7011f19f77d9b4e7a7e8bd | grep Data.db
+-rw-r--r-- 1 cassandra cassandra 997267 Dec  2 16:54 nb-7-big-Data.db
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT hora, temp FROM inmet.leituras WHERE estacao='S0001' AND dia='2026-01-01';" | cqlsh | grep -E 'sstable|SSTable|Bloom|Key cache|memtable|Merged|Read [0-9]+ live|Partition index|^ +[0-9]' | cut -c1-170
+    0 | 22.6
+    1 |   22
+    2 | 21.9
+    3 | 22.7
+    4 | 22.6
+    5 | 22.3
+    6 | 24.8
+    7 | 25.5
+    8 | 26.8
+    9 | 28.4
+   10 | 29.7
+   11 | 31.5
+   12 | 31.9
+   13 | 31.9
+   14 | 31.4
+   15 |   31
+   16 | 31.5
+   17 | 31.6
+   18 | 29.5
+   19 | 28.2
+   20 | 27.4
+   21 | 24.5
+   22 | 24.3
+   23 | 23.9
+                                                                              Acquiring sstable references [ReadStage-2] | 2026-12-02 16:54:10.121001 | 172.24.0.2 |      
+                                 Skipped 0/1 non-slice-intersecting sstables, included 0 due to tombstones [ReadStage-2] | 2026-12-02 16:54:10.122000 | 172.24.0.2 |      
+                                                                     Key cache hit for sstable 7, size = 0 [ReadStage-2] | 2026-12-02 16:54:10.122001 | 172.24.0.2 |      
+                                                                 Merged data from memtables and 1 sstables [ReadStage-2] | 2026-12-02 16:54:10.122002 | 172.24.0.2 |      
+                                                                   Read 24 live rows and 0 tombstone cells [ReadStage-2] | 2026-12-02 16:54:10.123000 | 172.24.0.2 |      
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT temp FROM inmet.leituras WHERE estacao='S0001' AND dia='2026-01-01' AND hora=10;" | cqlsh | grep -E 'sstable|SSTable|Bloom|Key cache|memtable|Merged|Read [0-9]+ live|Partition index|^ +[0-9]' | cut -c1-170
+ 29.7
+                                                                                     Acquiring sstable references [ReadStage-1] | 2026-12-02 16:54:12.129001 | 172.24.0.2 
+                                                                                        Merging memtable contents [ReadStage-1] | 2026-12-02 16:54:12.129002 | 172.24.0.2 
+                                                                            Key cache hit for sstable 7, size = 0 [ReadStage-1] | 2026-12-02 16:54:12.129003 | 172.24.0.2 
+                                                                           Read 1 live rows and 0 tombstone cells [ReadStage-1] | 2026-12-02 16:54:12.130000 | 172.24.0.2 
+
+[cassandra] $ nodetool tablestats inmet.leituras | grep -E 'SSTable count|Space used \(live\)'
+		SSTable count: 1
+		Old SSTable count: 0
+		Space used (live): 1103655
+
+RESULTADO espaço: lógico=2016000 B  antes=5497822 B (2.73x)  depois=1103655 B (0.55x)

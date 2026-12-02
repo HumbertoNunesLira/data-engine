@@ -1,0 +1,220 @@
+==============================================================
+D3 (cluster). Réplicas e níveis de consistência
+Pergunta: Com RF=3, o que muda entre ler com ONE e com QUORUM quando uma réplica perdeu a escrita?
+Data:     2026-12-02 14:00:04 -0300
+Versão:   Cassandra 5.0.9 (imagem 2f273c245a92)
+Nó:       cass1 (docker compose)
+==============================================================
+
+### 1. Três nós e keyspace com RF=3 (sem hints e sem read repair, para isolar o efeito)
+
+[cass1] $ nodetool status
+Datacenter: datacenter1
+=======================
+Status=Up/Down
+|/ State=Normal/Leaving/Joining/Moving
+--  Address     Load        Tokens  Owns (effective)  Host ID                               Rack 
+UN  172.24.0.2  119.81 KiB  16      64.7%             d880cb0c-8e35-4a03-83cb-12e76c078c21  rack1
+UN  172.24.0.3  80.07 KiB   16      59.3%             b98c2f53-ff30-4aad-80d6-ddff2cd425e8  rack1
+UN  172.24.0.4  114.65 KiB  16      76.0%             01b4361d-8f9d-487f-9368-c00d6b368b62  rack1
+
+
+[cass1] $ nodetool disablehandoff && nodetool statushandoff
+Hinted handoff is not running
+
+[cass2] $ nodetool disablehandoff && nodetool statushandoff
+Hinted handoff is not running
+
+[cass3] $ nodetool disablehandoff && nodetool statushandoff
+Hinted handoff is not running
+
+[cass1] cqlsh> DROP KEYSPACE IF EXISTS inmet;
+
+[cass1] cqlsh> CREATE KEYSPACE inmet WITH replication = {'class':'SimpleStrategy','replication_factor':3};
+CREATE TABLE inmet.leituras (
+  estacao text, dia date, hora int, temp double,
+  PRIMARY KEY ((estacao, dia), hora)
+) WITH read_repair = 'NONE' AND speculative_retry = 'NONE';
+
+[cass1] cqlsh> CONSISTENCY ALL;
+INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9);
+Consistency level set to ALL.
+
+[cass1] $ nodetool getendpoints inmet leituras A320:2026-11-12
+172.24.0.3
+172.24.0.2
+172.24.0.4
+
+### 2. cass3 sai do ar e a escrita de 28.4 acontece em QUORUM (2 de 3 réplicas)
+
+[host] $ docker compose stop cass3
+ Container data-engine-cassandra-cass3-1  Stopping
+ Container data-engine-cassandra-cass3-1  Stopped
+
+[cass1] $ nodetool status
+Datacenter: datacenter1
+=======================
+Status=Up/Down
+|/ State=Normal/Leaving/Joining/Moving
+--  Address     Load        Tokens  Owns (effective)  Host ID                               Rack 
+UN  172.24.0.2  95.78 KiB   16      100.0%            d880cb0c-8e35-4a03-83cb-12e76c078c21  rack1
+UN  172.24.0.3  80.07 KiB   16      100.0%            b98c2f53-ff30-4aad-80d6-ddff2cd425e8  rack1
+DN  172.24.0.4  114.65 KiB  16      100.0%            01b4361d-8f9d-487f-9368-c00d6b368b62  rack1
+
+
+[cass1] cqlsh> CONSISTENCY QUORUM;
+UPDATE inmet.leituras SET temp = 28.4 WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+Consistency level set to QUORUM.
+
+### 3. Com um nó fora do ar: ONE e QUORUM respondem; ALL não
+
+[cass1] cqlsh> CONSISTENCY ONE;
+SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+Consistency level set to ONE.
+
+ temp | carimbo
+------+------------------
+ 28.4 | 1796230855260144
+
+(1 rows)
+
+[cass1] cqlsh> CONSISTENCY QUORUM;
+SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+Consistency level set to QUORUM.
+
+ temp | carimbo
+------+------------------
+ 28.4 | 1796230855260144
+
+(1 rows)
+
+[cass1] cqlsh> CONSISTENCY ALL;
+SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+<stdin>:3:NoHostAvailable: ('Unable to complete the operation against any hosts', {<Host: 127.0.0.1:9042 datacenter1>: Unavailable('Error from server: code=1000 [Unavailable exception] message="Cannot achieve consistency level ALL" info={\'consistency\': \'ALL\', \'required_replicas\': 3, \'alive_replicas\': 2}')})
+Consistency level set to ALL.
+(código de saída diferente de zero)
+
+### 4. cass3 volta sem a escrita: ONE depende da réplica que o coordenador escolhe
+
+[host] $ docker compose start cass3
+ Container data-engine-cassandra-cass1-1  Waiting
+ Container data-engine-cassandra-cass1-1  Healthy
+ Container data-engine-cassandra-cass2-1  Waiting
+ Container data-engine-cassandra-cass2-1  Healthy
+ Container data-engine-cassandra-cass3-1  Starting
+ Container data-engine-cassandra-cass3-1  Started
+# 20 leituras com ONE e 20 com QUORUM por coordenador (contagem por valor lido):
+
+[cass1] $ { echo 'CONSISTENCY ONE;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+      6 27.9
+     14 28.4
+
+[cass2] $ { echo 'CONSISTENCY ONE;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+      2 27.9
+     18 28.4
+
+[cass3] $ { echo 'CONSISTENCY ONE;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+     20 28.4
+
+[cass1] $ { echo 'CONSISTENCY QUORUM;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+     20 28.4
+
+[cass2] $ { echo 'CONSISTENCY QUORUM;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+     20 28.4
+
+[cass3] $ { echo 'CONSISTENCY QUORUM;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+     20 28.4
+# Uma leitura ONE com TRACING, para ver qual réplica respondeu:
+
+[cass3] cqlsh> CONSISTENCY ONE;
+TRACING ON;
+SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+Consistency level set to ONE.
+TRACING set to ON
+
+ temp | carimbo
+------+------------------
+ 28.4 | 1796230855260144
+
+(1 rows)
+
+Tracing session: 106f5450-ee72-11f1-a558-c17b71910677
+
+ activity                                                                                                                                                  | timestamp                  | source     | source_elapsed | client
+-----------------------------------------------------------------------------------------------------------------------------------------------------------+----------------------------+------------+----------------+-----------
+                                                                                                                                        Execute CQL3 query | 2026-12-02 17:01:49.470000 | 172.24.0.4 |              0 | 127.0.0.1
+ Parsing SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10; [Native-Transport-Requests-14] | 2026-12-02 17:01:49.479000 | 172.24.0.4 |          10111 | 127.0.0.1
+                                                                                                        Preparing statement [Native-Transport-Requests-14] | 2026-12-02 17:01:49.482000 | 172.24.0.4 |          13148 | 127.0.0.1
+                                                                                         reading data from /172.24.0.3:7000 [Native-Transport-Requests-14] | 2026-12-02 17:01:49.485000 | 172.24.0.4 |          15968 | 127.0.0.1
+                                                             Sending READ_REQ message to /172.24.0.3:7000 message size 103 bytes [Messaging-EventLoop-3-6] | 2026-12-02 17:01:49.487000 | 172.24.0.4 |          17877 | 127.0.0.1
+                                                                                 READ_REQ message received from /172.24.0.4:7000 [Messaging-EventLoop-3-7] | 2026-12-02 17:01:49.501000 | 172.24.0.3 |           1554 | 127.0.0.1
+                                                                                                Executing single-partition query on leituras [ReadStage-1] | 2026-12-02 17:01:49.517000 | 172.24.0.3 |          17458 | 127.0.0.1
+                                                                                                                Acquiring sstable references [ReadStage-1] | 2026-12-02 17:01:49.517001 | 172.24.0.3 |          17888 | 127.0.0.1
+                                                                                                                   Merging memtable contents [ReadStage-1] | 2026-12-02 17:01:49.518000 | 172.24.0.3 |          18266 | 127.0.0.1
+                                                                                                      Read 1 live rows and 0 tombstone cells [ReadStage-1] | 2026-12-02 17:01:49.520000 | 172.24.0.3 |          20999 | 127.0.0.1
+                                                                                                      Enqueuing response to /172.24.0.4:7000 [ReadStage-1] | 2026-12-02 17:01:49.521000 | 172.24.0.3 |          21654 | 127.0.0.1
+                                                              Sending READ_RSP message to /172.24.0.4:7000 message size 87 bytes [Messaging-EventLoop-3-7] | 2026-12-02 17:01:49.522000 | 172.24.0.3 |          22896 | 127.0.0.1
+                                                                                 READ_RSP message received from /172.24.0.3:7000 [Messaging-EventLoop-3-2] | 2026-12-02 17:01:49.537000 | 172.24.0.4 |          67567 | 127.0.0.1
+                                                                                        Processing response from /172.24.0.3:7000 [RequestResponseStage-1] | 2026-12-02 17:01:49.537001 | 172.24.0.4 |          68382 | 127.0.0.1
+                                                                                                                                          Request complete | 2026-12-02 17:01:49.545729 | 172.24.0.4 |          75729 | 127.0.0.1
+
+
+### 5. Só a réplica desatualizada no ar: ONE responde o valor velho, QUORUM se recusa
+
+[host] $ docker compose stop cass1 cass2
+ Container data-engine-cassandra-cass2-1  Stopping
+ Container data-engine-cassandra-cass2-1  Stopped
+ Container data-engine-cassandra-cass1-1  Stopping
+ Container data-engine-cassandra-cass1-1  Stopped
+
+[cass3] cqlsh> CONSISTENCY ONE;
+SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+Consistency level set to ONE.
+
+ temp | carimbo
+------+------------------
+ 27.9 | 1796230839581298
+
+(1 rows)
+
+[cass3] cqlsh> CONSISTENCY QUORUM;
+SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+<stdin>:3:NoHostAvailable: ('Unable to complete the operation against any hosts', {<Host: 127.0.0.1:9042 datacenter1>: Unavailable('Error from server: code=1000 [Unavailable exception] message="Cannot achieve consistency level QUORUM" info={\'consistency\': \'QUORUM\', \'required_replicas\': 2, \'alive_replicas\': 1}')})
+Consistency level set to QUORUM.
+(código de saída diferente de zero)
+
+### 6. cass1 e cass2 voltam: QUORUM enxerga 28.4
+
+[host] $ docker compose start cass1 cass2
+ Container data-engine-cassandra-cass1-1  Starting
+ Container data-engine-cassandra-cass1-1  Started
+ Container data-engine-cassandra-cass1-1  Waiting
+ Container data-engine-cassandra-cass1-1  Healthy
+ Container data-engine-cassandra-cass2-1  Starting
+ Container data-engine-cassandra-cass2-1  Started
+
+[cass3] cqlsh> CONSISTENCY QUORUM;
+SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;
+Consistency level set to QUORUM.
+
+ temp | carimbo
+------+------------------
+ 28.4 | 1796230855260144
+
+(1 rows)
+
+### 7. Reparo: nodetool repair alinha as réplicas e ONE passa a ler 28.4 em todas
+
+[cass1] $ nodetool repair -full inmet leituras | tail -3
+[2026-12-02 17:03:13,410] Repair command #1 finished in 2 seconds
+[2026-12-02 17:03:13,437] condition satisfied queried for parent session status and discovered repair completed.
+[2026-12-02 17:03:13,437] Repair completed successfully
+
+[cass1] $ { echo 'CONSISTENCY ONE;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+     20 28.4
+
+[cass2] $ { echo 'CONSISTENCY ONE;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+     20 28.4
+
+[cass3] $ { echo 'CONSISTENCY ONE;'; for i in $(seq 20); do echo "SELECT temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12' AND hora=10;"; done; } | cqlsh | awk '$1 ~ /^2[78]\./ {print $1}' | sort | uniq -c
+     20 28.4

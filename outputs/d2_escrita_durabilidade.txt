@@ -1,0 +1,143 @@
+==============================================================
+D2. Escrita e durabilidade
+Pergunta: Qual log protege a escrita? O que sobrevive a um kill -9?
+Data:     2026-12-02 13:43:00 -0300
+Versão:   Cassandra 5.0.9 (imagem 2f273c245a92)
+Nó:       cassandra (docker compose)
+==============================================================
+
+### 1. Configuração do commitlog
+
+[cassandra] $ grep -E '^(commitlog_sync|commitlog_sync_period|commitlog_segment_size|commitlog_disk_access_mode|commitlog_total_space):' /etc/cassandra/cassandra.yaml
+commitlog_sync: periodic
+commitlog_sync_period: 10000ms
+commitlog_segment_size: 32MiB
+commitlog_disk_access_mode: legacy
+
+### 2. Commitlog antes da carga
+
+[cassandra] cqlsh> DROP KEYSPACE IF EXISTS inmet;
+
+[cassandra] cqlsh> CREATE KEYSPACE inmet WITH replication = {'class':'SimpleStrategy','replication_factor':1};
+CREATE TABLE inmet.leituras (
+  estacao text, dia date, hora int, temp double,
+  PRIMARY KEY ((estacao, dia), hora)
+) WITH CLUSTERING ORDER BY (hora ASC) AND compaction = {'class':'SizeTieredCompactionStrategy'};
+
+[cassandra] $ nodetool flush
+
+[cassandra] $ ls -ls /var/lib/cassandra/commitlog; du -sk /var/lib/cassandra/commitlog
+total 8
+4 -rw-r--r-- 1 cassandra cassandra 33554432 Dec  2 16:43 CommitLog-7-1796229668100.log
+4 -rw-r--r-- 1 cassandra cassandra 33554432 Dec  2 16:43 CommitLog-7-1796229668101.log
+12	/var/lib/cassandra/commitlog
+# Os segmentos nascem com 32 MiB pré-alocados (arquivo esparso): o tamanho do ls não muda.
+# O crescimento aparece no espaço realmente alocado (1a coluna do ls -ls e du).
+
+### 3. Carga de 300 mil linhas (500 estações x 25 dias x 24 h), uma mutação por linha
+
+[cassandra] $ python3 /scripts/leituras.py 500 25 > /tmp/carga.csv && wc -l < /tmp/carga.csv && cqlsh -e "COPY inmet.leituras (estacao,dia,hora,temp) FROM '/tmp/carga.csv' WITH HEADER=false AND MINBATCHSIZE=1 AND MAXBATCHSIZE=1" 2>&1 | tr '\r' '\n' | tail -1
+300000
+300000 rows imported from 1 files in 0 day, 0 hour, 0 minute, and 57.258 seconds (0 skipped).
+
+[cassandra] $ ls -ls /var/lib/cassandra/commitlog; du -sk /var/lib/cassandra/commitlog
+total 23160
+23156 -rw-r--r-- 1 cassandra cassandra 33554432 Dec  2 16:44 CommitLog-7-1796229668100.log
+    4 -rw-r--r-- 1 cassandra cassandra 33554432 Dec  2 16:43 CommitLog-7-1796229668101.log
+23164	/var/lib/cassandra/commitlog
+
+### 4. Flush da carga, para que só as próximas linhas dependam do commitlog
+
+[cassandra] $ nodetool flush inmet
+
+[cassandra] $ ls /var/lib/cassandra/data/inmet/leituras-76494590ee6f11f18ef9c32b0b9577c9 | grep Data.db
+nb-1-big-Data.db
+nb-2-big-Data.db
+
+[cassandra] $ ls -ls /var/lib/cassandra/commitlog; du -sk /var/lib/cassandra/commitlog
+total 23160
+23156 -rw-r--r-- 1 cassandra cassandra 33554432 Dec  2 16:44 CommitLog-7-1796229668100.log
+    4 -rw-r--r-- 1 cassandra cassandra 33554432 Dec  2 16:43 CommitLog-7-1796229668101.log
+23164	/var/lib/cassandra/commitlog
+
+### 5. Três linhas da A320 gravadas SEM flush
+
+[cassandra] cqlsh> INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 10, 27.9);
+INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 11, 28.6);
+INSERT INTO inmet.leituras (estacao, dia, hora, temp) VALUES ('A320', '2026-11-12', 12, 29.3);
+
+[cassandra] $ ls /var/lib/cassandra/data/inmet/leituras-76494590ee6f11f18ef9c32b0b9577c9 | grep Data.db
+nb-1-big-Data.db
+nb-2-big-Data.db
+
+[cassandra] $ nodetool tablestats inmet.leituras | grep -E 'SSTable count|Memtable cell count|Memtable switch count'
+		SSTable count: 2
+		Old SSTable count: 0
+		Memtable cell count: 3
+		Memtable switch count: 2
+# As SSTables são as mesmas do passo 4: as três linhas só existem na memtable e no commitlog.
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-76494590ee6f11f18ef9c32b0b9577c9/*-Data.db; do echo $(basename $f): $(sstabledump -d $f | grep -c '^\[A320'); done
+nb-1-big-Data.db: 0
+nb-2-big-Data.db: 0
+
+### 6. kill -9 no processo Java, de dentro do contêiner
+
+[cassandra] $ ps -eo pid,comm
+  PID COMMAND
+    1 docker-init
+    7 java
+ 2228 ps
+
+[cassandra] $ date '+%F %T'; kill -9 $(pgrep -x java)
+2026-12-02 16:44:49
+
+[host] $ docker inspect -f 'estado={{.State.Status}} codigo_saida={{.State.ExitCode}} OOM={{.State.OOMKilled}}' 69a915eea2dc1c99ac1039f7370e6979a76fbe77934b14a06e9ae059ca8f5b76
+estado=exited codigo_saida=137 OOM=false
+# Código 137 = 128 + 9 (SIGKILL). O volume com o commitlog permanece.
+
+### 7. Novo início e replay do commitlog
+
+[host] $ docker compose start cassandra
+ Container data-engine-cassandra-cassandra-1  Starting
+ Container data-engine-cassandra-cassandra-1  Started
+
+[host] $ docker logs --since 2026-12-02T16:44:52Z 69a915eea2dc1c99ac1039f7370e6979a76fbe77934b14a06e9ae059ca8f5b76 2>&1 | grep -E 'CommitLog(Reader)?.java|Flushing.java.*/inmet/' | head -20
+INFO  [main] 2026-12-02T16:45:05,900 CommitLog.java:206 - Replaying /opt/cassandra/data/commitlog/CommitLog-7-1796229668100.log, /opt/cassandra/data/commitlog/CommitLog-7-1796229668101.log
+INFO  [main] 2026-12-02T16:45:05,988 CommitLogReader.java:103 - Skipping playback of empty log: CommitLog-7-1796229668101.log
+INFO  [main] 2026-12-02T16:45:09,020 CommitLogReader.java:257 - Finished reading /opt/cassandra/data/commitlog/CommitLog-7-1796229668100.log
+INFO  [PerDiskMemtableFlushWriter_0:1] 2026-12-02T16:45:09,314 Flushing.java:179 - Completed flushing /var/lib/cassandra/data/inmet/leituras-76494590ee6f11f18ef9c32b0b9577c9/nb-3-big-Data.db (85B) for commitlog position CommitLogPosition(segmentId=1796229900554, position=2186)
+INFO  [main] 2026-12-02T16:45:09,375 CommitLog.java:210 - Log replay complete, 5 replayed mutations in 3474 ms
+
+### 8. Prova: os dados sobreviveram
+
+[cassandra] cqlsh> SELECT estacao, dia, hora, temp, WRITETIME(temp) AS carimbo FROM inmet.leituras WHERE estacao='A320' AND dia='2026-11-12';
+
+ estacao | dia        | hora | temp | carimbo
+---------+------------+------+------+------------------
+    A320 | 2026-11-12 |   10 | 27.9 | 1796229867402366
+    A320 | 2026-11-12 |   11 | 28.6 | 1796229867406444
+    A320 | 2026-11-12 |   12 | 29.3 | 1796229867409205
+
+(3 rows)
+
+[cassandra] $ ls /var/lib/cassandra/data/inmet/leituras-76494590ee6f11f18ef9c32b0b9577c9 | grep Data.db
+nb-1-big-Data.db
+nb-2-big-Data.db
+nb-3-big-Data.db
+
+[cassandra] $ for f in /var/lib/cassandra/data/inmet/leituras-76494590ee6f11f18ef9c32b0b9577c9/*-Data.db; do echo $(basename $f); sstabledump -d $f | grep '^\[A320' || true; done
+nb-1-big-Data.db
+nb-2-big-Data.db
+nb-3-big-Data.db
+[A320:2026-11-12]@28 Row[info=[ts=1796229867402366] ]: 10 | [temp=27.9 ts=1796229867402366]
+[A320:2026-11-12]@46 Row[info=[ts=1796229867406444] ]: 11 | [temp=28.6 ts=1796229867406444]
+[A320:2026-11-12]@65 Row[info=[ts=1796229867409205] ]: 12 | [temp=29.3 ts=1796229867409205]
+
+[cassandra] cqlsh> SELECT COUNT(*) FROM inmet.leituras WHERE estacao='S0001' AND dia='2026-01-01';
+
+ count
+-------
+    24
+
+(1 rows)

@@ -1,0 +1,357 @@
+==============================================================
+D6. Extensão: busca vetorial com SAI
+Pergunta: Onde o índice mora? Ele é atualizado junto com o dado? (grave e busque imediatamente)
+Data:     2026-12-02 13:54:18 -0300
+Versão:   Cassandra 5.0.9 (imagem 2f273c245a92)
+Nó:       cassandra (docker compose)
+==============================================================
+
+### 1. Tabela de perfis diários (Figura 19: [temperatura máxima, umidade]) e índice SAI
+
+[cassandra] cqlsh> DROP KEYSPACE IF EXISTS inmet;
+
+[cassandra] cqlsh> CREATE KEYSPACE inmet WITH replication = {'class':'SimpleStrategy','replication_factor':1};
+CREATE TABLE inmet.dias (
+  estacao text, dia date, perfil vector<float, 2>,
+  PRIMARY KEY (estacao, dia)
+);
+CREATE INDEX dias_perfil ON inmet.dias (perfil) USING 'sai' WITH OPTIONS = {'similarity_function':'euclidean'};
+
+Warnings :
+SAI ANN indexes on vector columns are experimental and are not recommended for production use.
+They don't yet support SELECT queries with:
+ * Consistency level higher than ONE/LOCAL_ONE.
+ * Paging.
+ * No LIMIT clauses.
+ * PER PARTITION LIMIT clauses.
+ * GROUP BY clauses.
+ * Aggregation functions.
+ * Filters on columns without a SAI index.
+
+
+[cassandra] $ nodetool disableautocompaction inmet dias
+
+[cassandra] cqlsh> INSERT INTO inmet.dias (estacao, dia, perfil) VALUES ('A320', '2026-11-05', [30.8, 65]);
+INSERT INTO inmet.dias (estacao, dia, perfil) VALUES ('A320', '2026-10-02', [31.5, 60]);
+INSERT INTO inmet.dias (estacao, dia, perfil) VALUES ('A320', '2026-10-20', [27.1, 84]);
+INSERT INTO inmet.dias (estacao, dia, perfil) VALUES ('A320', '2026-08-15', [26.4, 88]);
+
+[cassandra] $ nodetool flush inmet dias
+
+### 2. Onde o índice mora: componentes SAI ao lado da SSTable, com o mesmo prefixo
+
+[cassandra] $ ls -l /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | awk '{print $5, $9}'
+ 
+47 nb-1-big-CompressionInfo.db
+94 nb-1-big-Data.db
+10 nb-1-big-Digest.crc32
+16 nb-1-big-Filter.db
+8 nb-1-big-Index.db
+29 nb-1-big-SAI+aa+ClusteringKeyBlockOffsets.db
+42 nb-1-big-SAI+aa+ClusteringKeyBlocks.db
+0 nb-1-big-SAI+aa+GroupComplete.db
+346 nb-1-big-SAI+aa+GroupMeta.db
+29 nb-1-big-SAI+aa+PartitionKeyBlockOffsets.db
+31 nb-1-big-SAI+aa+PartitionKeyBlocks.db
+25 nb-1-big-SAI+aa+PartitionToSize.db
+29 nb-1-big-SAI+aa+RowToPartition.db
+33 nb-1-big-SAI+aa+RowToToken.db
+24 nb-1-big-SAI+aa+dias_perfil+ColumnComplete.db
+24 nb-1-big-SAI+aa+dias_perfil+CompressedVectors.db
+308 nb-1-big-SAI+aa+dias_perfil+Meta.db
+135 nb-1-big-SAI+aa+dias_perfil+PostingLists.db
+615 nb-1-big-SAI+aa+dias_perfil+TermsData.db
+4902 nb-1-big-Statistics.db
+56 nb-1-big-Summary.db
+509 nb-1-big-TOC.txt
+
+[cassandra] $ cat /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd/*-TOC.txt
+CompressionInfo.db
+Data.db
+Digest.crc32
+Filter.db
+Index.db
+SAI+aa+ClusteringKeyBlockOffsets.db
+SAI+aa+ClusteringKeyBlocks.db
+SAI+aa+GroupComplete.db
+SAI+aa+GroupMeta.db
+SAI+aa+PartitionKeyBlockOffsets.db
+SAI+aa+PartitionKeyBlocks.db
+SAI+aa+PartitionToSize.db
+SAI+aa+RowToPartition.db
+SAI+aa+RowToToken.db
+SAI+aa+dias_perfil+ColumnComplete.db
+SAI+aa+dias_perfil+CompressedVectors.db
+SAI+aa+dias_perfil+Meta.db
+SAI+aa+dias_perfil+PostingLists.db
+SAI+aa+dias_perfil+TermsData.db
+Statistics.db
+Summary.db
+TOC.txt
+
+[cassandra] cqlsh> SELECT index_name, table_name, column_name, is_queryable FROM system_views.sai_column_indexes WHERE keyspace_name='inmet';
+
+ index_name  | table_name | column_name | is_queryable
+-------------+------------+-------------+--------------
+ dias_perfil |       dias |      perfil |         True
+
+(1 rows)
+# Busca com a pergunta de hoje, 12/nov = [31.2, 62], como na aula:
+
+[cassandra] cqlsh> SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;
+
+ estacao | dia        | perfil     | similaridade
+---------+------------+------------+--------------
+    A320 | 2026-10-02 | [31.5, 60] |     0.196464
+    A320 | 2026-11-05 | [30.8, 65] |     0.098425
+    A320 | 2026-10-20 | [27.1, 84] |     0.001993
+    A320 | 2026-08-15 | [26.4, 88] |     0.001428
+
+(4 rows)
+# similarity_euclidean = 1 / (1 + d^2), logo d = sqrt(1/s - 1). A aula dá 2.0 para 02/out e 3.0 para 05/nov:
+
+[cassandra] $ cqlsh -e "SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;" | awk '$1=="A320" {printf "%s distancia=%.2f\n", $3, sqrt(1/$NF - 1)}'
+2026-10-02 distancia=2.02
+2026-11-05 distancia=3.03
+2026-10-20 distancia=22.38
+2026-08-15 distancia=26.44
+
+### 3. Grave e busque imediatamente (sem flush): o índice vem junto com o dado
+
+[cassandra] $ ls /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | grep -c SAI
+14
+
+[cassandra] cqlsh> INSERT INTO inmet.dias (estacao, dia, perfil) VALUES ('A320', '2026-11-12', [31.2, 62]);
+SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;
+
+ estacao | dia        | perfil     | similaridade
+---------+------------+------------+--------------
+    A320 | 2026-11-12 | [31.2, 62] |            1
+    A320 | 2026-10-02 | [31.5, 60] |     0.196464
+    A320 | 2026-11-05 | [30.8, 65] |     0.098425
+    A320 | 2026-10-20 | [27.1, 84] |     0.001993
+
+(4 rows)
+
+[cassandra] $ ls /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | grep -c SAI
+14
+# Nenhum arquivo novo: o dado e o vetor estão na memtable (e o índice em memória junto).
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;" | cqlsh | grep -iE 'sstable|SSTable|SAI|index|Index|ANN|vector|memtable|Merged|live rows|^ +[A-Z][0-9]+ ' | cut -c1-190
+    A320 | 2026-11-12 | [31.2, 62] |            1
+    A320 | 2026-10-02 | [31.5, 60] |     0.196464
+    A320 | 2026-11-05 | [30.8, 65] |     0.098425
+    A320 | 2026-10-20 | [27.1, 84] |     0.001993
+ Parsing SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4; [Native-Transport-Requests-5] | 2026
+                                                                 Index mean cardinalities are dias_perfil:9223372036854775807. Scanning with dias_perfil. [Native-Transport-Requests-5] | 2026
+                                                                                                        Submitted scanning all ranges requests to 1 nodes [Native-Transport-Requests-5] | 2026
+                                                                                                                     Executing read on inmet.dias using index dias_perfil [ReadStage-1] | 2026
+                                                                                             Disk based ANN initial for topK 9 visited 4 nodes to return 4 results from 1 [ReadStage-1] | 2026
+                                                                   Memory based ANN initial for topK 4 visited 1 nodes to return 1 results from SkipListMemtable@4805ad49 [ReadStage-1] | 2026
+                                                                  Memory based ANN re-query for topK 4 visited 1 nodes to return 0 results from SkipListMemtable@4805ad49 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                    Key cache hit for sstable 1, size = 0 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                    Key cache hit for sstable 1, size = 0 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                    Key cache hit for sstable 1, size = 0 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                   Read 4 live rows and 0 tombstone cells [ReadStage-1] | 2026
+                                                                 Index mean cardinalities are dias_perfil:9223372036854775807. Scanning with dias_perfil. [Native-Transport-Requests-5] | 2026
+RESULTADO buscas ANN=2 (uma por índice: SSTable ou memtable), nós visitados=5
+
+### 4. Atualização e remoção também são refletidas na busca seguinte
+
+[cassandra] cqlsh> UPDATE inmet.dias SET perfil = [31.2, 61.9] WHERE estacao='A320' AND dia='2026-10-20';
+SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;
+
+ estacao | dia        | perfil       | similaridade
+---------+------------+--------------+--------------
+    A320 | 2026-11-12 |   [31.2, 62] |            1
+    A320 | 2026-10-20 | [31.2, 61.9] |     0.990099
+    A320 | 2026-10-02 |   [31.5, 60] |     0.196464
+    A320 | 2026-11-05 |   [30.8, 65] |     0.098425
+
+(4 rows)
+
+[cassandra] cqlsh> DELETE FROM inmet.dias WHERE estacao='A320' AND dia='2026-10-20';
+SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;
+
+ estacao | dia        | perfil     | similaridade
+---------+------------+------------+--------------
+    A320 | 2026-11-12 | [31.2, 62] |            1
+    A320 | 2026-10-02 | [31.5, 60] |     0.196464
+    A320 | 2026-11-05 | [30.8, 65] |     0.098425
+    A320 | 2026-08-15 | [26.4, 88] |     0.001428
+
+(4 rows)
+
+[cassandra] $ nodetool flush inmet dias
+
+[cassandra] $ ls -l /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | awk '{print $5, $9}'
+ 
+47 nb-1-big-CompressionInfo.db
+94 nb-1-big-Data.db
+10 nb-1-big-Digest.crc32
+16 nb-1-big-Filter.db
+8 nb-1-big-Index.db
+29 nb-1-big-SAI+aa+ClusteringKeyBlockOffsets.db
+42 nb-1-big-SAI+aa+ClusteringKeyBlocks.db
+0 nb-1-big-SAI+aa+GroupComplete.db
+346 nb-1-big-SAI+aa+GroupMeta.db
+29 nb-1-big-SAI+aa+PartitionKeyBlockOffsets.db
+31 nb-1-big-SAI+aa+PartitionKeyBlocks.db
+25 nb-1-big-SAI+aa+PartitionToSize.db
+29 nb-1-big-SAI+aa+RowToPartition.db
+33 nb-1-big-SAI+aa+RowToToken.db
+24 nb-1-big-SAI+aa+dias_perfil+ColumnComplete.db
+24 nb-1-big-SAI+aa+dias_perfil+CompressedVectors.db
+308 nb-1-big-SAI+aa+dias_perfil+Meta.db
+135 nb-1-big-SAI+aa+dias_perfil+PostingLists.db
+615 nb-1-big-SAI+aa+dias_perfil+TermsData.db
+4902 nb-1-big-Statistics.db
+56 nb-1-big-Summary.db
+509 nb-1-big-TOC.txt
+47 nb-2-big-CompressionInfo.db
+58 nb-2-big-Data.db
+9 nb-2-big-Digest.crc32
+16 nb-2-big-Filter.db
+8 nb-2-big-Index.db
+29 nb-2-big-SAI+aa+ClusteringKeyBlockOffsets.db
+32 nb-2-big-SAI+aa+ClusteringKeyBlocks.db
+0 nb-2-big-SAI+aa+GroupComplete.db
+346 nb-2-big-SAI+aa+GroupMeta.db
+29 nb-2-big-SAI+aa+PartitionKeyBlockOffsets.db
+31 nb-2-big-SAI+aa+PartitionKeyBlocks.db
+25 nb-2-big-SAI+aa+PartitionToSize.db
+29 nb-2-big-SAI+aa+RowToPartition.db
+33 nb-2-big-SAI+aa+RowToToken.db
+24 nb-2-big-SAI+aa+dias_perfil+ColumnComplete.db
+24 nb-2-big-SAI+aa+dias_perfil+CompressedVectors.db
+308 nb-2-big-SAI+aa+dias_perfil+Meta.db
+79 nb-2-big-SAI+aa+dias_perfil+PostingLists.db
+327 nb-2-big-SAI+aa+dias_perfil+TermsData.db
+4922 nb-2-big-Statistics.db
+56 nb-2-big-Summary.db
+509 nb-2-big-TOC.txt
+
+### 5. Cada SSTable tem seu próprio índice: mais 4 cargas de 200 vetores, um flush por carga
+
+[cassandra] $ python3 -c "
+import random
+r=random.Random(1)
+for i in range(200):
+  print('INSERT INTO inmet.dias (estacao, dia, perfil) VALUES (\'S%04d\', \'2026-0%d-%02d\', [%.1f, %.1f]);' % (i, 1, 1+i%28, r.uniform(18,36), r.uniform(30,95)))
+" > /tmp/v.cql && cqlsh -f /tmp/v.cql && wc -l < /tmp/v.cql && nodetool flush inmet dias
+200
+
+[cassandra] $ python3 -c "
+import random
+r=random.Random(2)
+for i in range(200):
+  print('INSERT INTO inmet.dias (estacao, dia, perfil) VALUES (\'S%04d\', \'2026-0%d-%02d\', [%.1f, %.1f]);' % (i, 2, 1+i%28, r.uniform(18,36), r.uniform(30,95)))
+" > /tmp/v.cql && cqlsh -f /tmp/v.cql && wc -l < /tmp/v.cql && nodetool flush inmet dias
+200
+
+[cassandra] $ python3 -c "
+import random
+r=random.Random(3)
+for i in range(200):
+  print('INSERT INTO inmet.dias (estacao, dia, perfil) VALUES (\'S%04d\', \'2026-0%d-%02d\', [%.1f, %.1f]);' % (i, 3, 1+i%28, r.uniform(18,36), r.uniform(30,95)))
+" > /tmp/v.cql && cqlsh -f /tmp/v.cql && wc -l < /tmp/v.cql && nodetool flush inmet dias
+200
+
+[cassandra] $ python3 -c "
+import random
+r=random.Random(4)
+for i in range(200):
+  print('INSERT INTO inmet.dias (estacao, dia, perfil) VALUES (\'S%04d\', \'2026-0%d-%02d\', [%.1f, %.1f]);' % (i, 4, 1+i%28, r.uniform(18,36), r.uniform(30,95)))
+" > /tmp/v.cql && cqlsh -f /tmp/v.cql && wc -l < /tmp/v.cql && nodetool flush inmet dias
+200
+
+[cassandra] $ ls /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | grep -c -- '-big-Data.db'; ls /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | grep -c SAI
+6
+84
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;" | cqlsh | grep -iE 'sstable|SSTable|SAI|index|Index|ANN|vector|memtable|Merged|live rows|^ +[A-Z][0-9]+ ' | cut -c1-190
+    A320 | 2026-11-12 |   [31.2, 62] |            1
+   S0030 | 2026-02-03 |   [31, 61.6] |     0.833332
+   S0119 | 2026-02-08 |   [31, 62.4] |     0.833332
+   S0094 | 2026-01-11 | [30.7, 63.1] |     0.406505
+ Parsing SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4; [Native-Transport-Requests-16] | 202
+                                                                 Index mean cardinalities are dias_perfil:9223372036854775807. Scanning with dias_perfil. [Native-Transport-Requests-16] | 202
+                                                                                                        Submitted scanning all ranges requests to 1 nodes [Native-Transport-Requests-16] | 202
+                                                                                                                      Executing read on inmet.dias using index dias_perfil [ReadStage-1] | 202
+                                                                                             Disk based ANN initial for topK 9 visited 81 nodes to return 9 results from 3 [ReadStage-1] | 202
+                                                                                             Disk based ANN initial for topK 9 visited 92 nodes to return 9 results from 4 [ReadStage-1] | 202
+                                                                                             Disk based ANN initial for topK 9 visited 75 nodes to return 9 results from 5 [ReadStage-1] | 202
+                                                                                             Disk based ANN initial for topK 9 visited 71 nodes to return 9 results from 6 [ReadStage-1] | 202
+                                                                                              Disk based ANN initial for topK 9 visited 4 nodes to return 4 results from 1 [ReadStage-1] | 202
+                                                                                              Disk based ANN initial for topK 9 visited 2 nodes to return 1 results from 2 [ReadStage-1] | 202
+                                                                                             Disk based ANN re-query for topK 9 visited 2 nodes to return 0 results from 2 [ReadStage-1] | 202
+                                                                                                                                                 Merging memtable contents [ReadStage-1] | 202
+                                                                                                                             Partition index found for sstable 4, size = 0 [ReadStage-1] | 202
+                                                                                                                                                 Merging memtable contents [ReadStage-1] | 202
+                                                                                                                             Partition index found for sstable 2, size = 0 [ReadStage-1] | 202
+                                                                                                                                                 Merging memtable contents [ReadStage-1] | 202
+                                                                                                                             Partition index found for sstable 4, size = 0 [ReadStage-1] | 202
+                                                                                                                                                 Merging memtable contents [ReadStage-1] | 202
+                                                                                                                             Partition index found for sstable 3, size = 0 [ReadStage-1] | 202
+                                                                                                                                    Read 4 live rows and 0 tombstone cells [ReadStage-1] | 202
+                                                                 Index mean cardinalities are dias_perfil:9223372036854775807. Scanning with dias_perfil. [Native-Transport-Requests-16] | 202
+RESULTADO buscas ANN=6 (uma por índice: SSTable ou memtable), nós visitados=325
+
+### 6. Após a compactação: um índice só
+
+[cassandra] $ nodetool compact inmet dias
+
+[cassandra] $ ls /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | grep -c -- '-big-Data.db'; ls /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | grep -c SAI
+1
+14
+
+[cassandra] $ ls -l /var/lib/cassandra/data/inmet/dias-094ea460ee7111f19f77d9b4e7a7e8bd | awk '{print $5, $9}'
+ 
+63 nb-7-big-CompressionInfo.db
+12438 nb-7-big-Data.db
+10 nb-7-big-Digest.crc32
+264 nb-7-big-Filter.db
+2056 nb-7-big-Index.db
+56 nb-7-big-SAI+aa+ClusteringKeyBlockOffsets.db
+2967 nb-7-big-SAI+aa+ClusteringKeyBlocks.db
+0 nb-7-big-SAI+aa+GroupComplete.db
+347 nb-7-big-SAI+aa+GroupMeta.db
+37 nb-7-big-SAI+aa+PartitionKeyBlockOffsets.db
+968 nb-7-big-SAI+aa+PartitionKeyBlocks.db
+27 nb-7-big-SAI+aa+PartitionToSize.db
+131 nb-7-big-SAI+aa+RowToPartition.db
+6538 nb-7-big-SAI+aa+RowToToken.db
+24 nb-7-big-SAI+aa+dias_perfil+ColumnComplete.db
+24 nb-7-big-SAI+aa+dias_perfil+CompressedVectors.db
+318 nb-7-big-SAI+aa+dias_perfil+Meta.db
+19287 nb-7-big-SAI+aa+dias_perfil+PostingLists.db
+115239 nb-7-big-SAI+aa+dias_perfil+TermsData.db
+5505 nb-7-big-Statistics.db
+76 nb-7-big-Summary.db
+509 nb-7-big-TOC.txt
+
+[cassandra] $ printf 'TRACING ON;\n%s\n' "SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4;" | cqlsh | grep -iE 'sstable|SSTable|SAI|index|Index|ANN|vector|memtable|Merged|live rows|^ +[A-Z][0-9]+ ' | cut -c1-190
+    A320 | 2026-11-12 |   [31.2, 62] |            1
+   S0030 | 2026-02-03 |   [31, 61.6] |     0.833332
+   S0119 | 2026-02-08 |   [31, 62.4] |     0.833332
+   S0094 | 2026-01-11 | [30.7, 63.1] |     0.406505
+ Parsing SELECT estacao, dia, perfil, similarity_euclidean(perfil, [31.2, 62]) AS similaridade FROM inmet.dias ORDER BY perfil ANN OF [31.2, 62] LIMIT 4; [Native-Transport-Requests-2] | 2026
+                                                                 Index mean cardinalities are dias_perfil:9223372036854775807. Scanning with dias_perfil. [Native-Transport-Requests-2] | 2026
+                                                                                                        Submitted scanning all ranges requests to 1 nodes [Native-Transport-Requests-2] | 2026
+                                                                                                                     Executing read on inmet.dias using index dias_perfil [ReadStage-1] | 2026
+                                                                                            Disk based ANN initial for topK 9 visited 71 nodes to return 9 results from 7 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                    Key cache hit for sstable 7, size = 0 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                    Key cache hit for sstable 7, size = 0 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                    Key cache hit for sstable 7, size = 0 [ReadStage-1] | 2026
+                                                                                                                                                Merging memtable contents [ReadStage-1] | 2026
+                                                                                                                                    Key cache hit for sstable 7, size = 0 [ReadStage-1] | 2026
+                                                                                                                                   Read 4 live rows and 0 tombstone cells [ReadStage-1] | 2026
+                                                                 Index mean cardinalities are dias_perfil:9223372036854775807. Scanning with dias_perfil. [Native-Transport-Requests-2] | 2026
+RESULTADO buscas ANN=1 (uma por índice: SSTable ou memtable), nós visitados=71
